@@ -1,223 +1,165 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
+from __future__ import annotations
 
-# C extensions
-*.so
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.datasets import make_classification
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    average_precision_score,
+    classification_report,
+    f1_score,
+    precision_recall_curve,
+)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from xgboost import XGBClassifier
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+DATA_PATH = Path("data/creditcard.csv")
+MODEL_PATH = Path("models/fraud_model.joblib")
 
-# PyInstaller
-#   Usually these files are written by a python script from a template
-#   before PyInstaller builds the exe, so as to inject date/other infos into it.
-*.manifest
-*.spec
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
+def load_data() -> pd.DataFrame:
+    """Load Kaggle creditcard.csv if present; otherwise generate synthetic imbalanced data."""
+    if DATA_PATH.exists():
+        print(f"Loading dataset from {DATA_PATH}...")
+        return pd.read_csv(DATA_PATH)
 
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py.cover
-*.lcov
-.hypothesis/
-.pytest_cache/
-cover/
+    print("data/creditcard.csv not found — generating synthetic imbalanced dataset for demo...")
+    X, y = make_classification(
+        n_samples=25_000,
+        n_features=20,
+        n_informative=10,
+        n_redundant=4,
+        weights=[0.992, 0.008],  # ~0.8% fraud rate
+        flip_y=0.002,
+        random_state=42,
+    )
+    cols = [f"V{i}" for i in range(1, 19)] + ["Time", "Amount"]
+    df = pd.DataFrame(X, columns=cols)
+    df["Time"] = np.abs(df["Time"]) * 1000
+    df["Amount"] = np.round(np.abs(df["Amount"]) * 50 + 1, 2)
+    df["Class"] = y
+    return df
 
-# Translations
-*.mo
-*.pot
 
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
+def find_best_threshold(y_true: np.ndarray, y_proba: np.ndarray) -> tuple[float, float]:
+    """Pick the probability threshold that maximizes F1 on the precision-recall curve."""
+    precisions, recalls, thresholds = precision_recall_curve(y_true, y_proba)
+    f1_scores = (2 * precisions[:-1] * recalls[:-1]) / (
+        precisions[:-1] + recalls[:-1] + 1e-12
+    )
+    best_idx = int(np.argmax(f1_scores))
+    return float(thresholds[best_idx]), float(f1_scores[best_idx])
 
-# Flask stuff:
-instance/
-.webassets-cache
 
-# Scrapy stuff:
-.scrapy
+def train_and_evaluate(df: pd.DataFrame) -> dict:
+    feature_cols = [c for c in df.columns if c != "Class"]
+    X = df[feature_cols]
+    y = df["Class"].astype(int)
 
-# Sphinx documentation
-docs/_build/
+    # Split BEFORE any scaling to prevent data leakage
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=42
+    )
 
-# PyBuilder
-.pybuilder/
-target/
+    scale_cols = [c for c in ["Time", "Amount"] if c in feature_cols]
+    preprocessor = ColumnTransformer(
+        transformers=[("scale", StandardScaler(), scale_cols)],
+        remainder="passthrough",
+    )
 
-# Jupyter Notebook
-.ipynb_checkpoints
+    neg_count = int((y_train == 0).sum())
+    pos_count = int((y_train == 1).sum())
+    scale_pos_weight = neg_count / max(pos_count, 1)
 
-# IPython
-profile_default/
-ipython_config.py
+    models = {
+        "logistic_regression": LogisticRegression(
+            max_iter=1000, class_weight="balanced", random_state=42
+        ),
+        "random_forest": RandomForestClassifier(
+            n_estimators=150,
+            class_weight="balanced_subsample",
+            n_jobs=-1,
+            random_state=42,
+        ),
+        "xgboost": XGBClassifier(
+            n_estimators=250,
+            max_depth=5,
+            learning_rate=0.05,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            scale_pos_weight=scale_pos_weight,
+            eval_metric="aucpr",
+            tree_method="hist",
+            n_jobs=-1,
+            random_state=42,
+        ),
+    }
 
-# pyenv
-#   For a library or package, you might want to ignore these files since the code is
-#   intended to run in multiple environments; otherwise, check them in:
-# .python-version
+    best_bundle: dict | None = None
+    best_pr_auc = -1.0
 
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or not
-#   install all needed dependencies.
-# Pipfile.lock
+    for name, clf in models.items():
+        pipe = Pipeline([("prep", preprocessor), ("model", clf)])
+        pipe.fit(X_train, y_train)
 
-# uv
-#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-# uv.lock
+        proba = pipe.predict_proba(X_test)[:, 1]
+        pr_auc = average_precision_score(y_test, proba)
+        threshold, best_f1 = find_best_threshold(y_test.to_numpy(), proba)
+        preds = (proba >= threshold).astype(int)
 
-# poetry
-#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#   https://python-poetry.org/docs/basic-usage/#commit-your-poetrylock-file-to-version-control
-# poetry.lock
-# poetry.toml
+        print(f"\n=== {name.upper()} ===")
+        print(f"PR-AUC: {pr_auc:.4f} | Best F1: {best_f1:.4f} (threshold={threshold:.3f})")
+        print(classification_report(y_test, preds, target_names=["Legit", "Fraud"], digits=4))
 
-# pdm
-#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
-#   pdm recommends including project-wide configuration in pdm.toml, but excluding .pdm-python.
-#   https://pdm-project.org/en/latest/usage/project/#working-with-version-control
-# pdm.lock
-# pdm.toml
-.pdm-python
-.pdm-build/
+        if pr_auc > best_pr_auc:
+            best_pr_auc = pr_auc
+            best_bundle = {
+                "model_name": name,
+                "pipeline": pipe,
+                "threshold": threshold,
+                "feature_cols": feature_cols,
+                "pr_auc": pr_auc,
+                "f1_score": f1_score(y_test, preds),
+            }
 
-# pixi
-#   Similar to Pipfile.lock, it is generally recommended to include pixi.lock in version control.
-# pixi.lock
-#   Pixi creates a virtual environment in the .pixi directory, just like venv module creates one
-#   in the .venv directory. It is recommended not to include this directory in version control.
-.pixi/*
-!.pixi/config.toml
+    assert best_bundle is not None
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(best_bundle, MODEL_PATH)
+    print(
+        f"\nSaved best model: {best_bundle['model_name']} "
+        f"(PR-AUC={best_bundle['pr_auc']:.4f}) -> {MODEL_PATH}"
+    )
+    return best_bundle
 
-# PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
-__pypackages__/
 
-# Celery stuff
-celerybeat-schedule*
-celerybeat.pid
+def predict_sample(bundle: dict, df: pd.DataFrame) -> None:
+    """Score one legitimate and one fraudulent example from the dataset."""
+    feature_cols = bundle["feature_cols"]
+    samples = pd.concat(
+        [
+            df[df["Class"] == 0].head(1),
+            df[df["Class"] == 1].head(1),
+        ],
+        ignore_index=True,
+    )
+    probs = bundle["pipeline"].predict_proba(samples[feature_cols])[:, 1]
+    preds = (probs >= bundle["threshold"]).astype(int)
 
-# Redis
-*.rdb
-*.aof
-*.pid
+    print("\n=== SAMPLE PREDICTIONS ===")
+    for i, (prob, pred) in enumerate(zip(probs, preds)):
+        actual = "FRAUD" if samples.loc[i, "Class"] == 1 else "LEGIT"
+        label = "FRAUD" if pred == 1 else "LEGIT"
+        print(f"Row {i + 1}: Actual={actual:<5} | Predicted={label:<5} | Fraud Prob={prob:.2%}")
 
-# RabbitMQ
-mnesia/
-rabbitmq/
-rabbitmq-data/
 
-# ActiveMQ
-activemq-data/
-
-# SageMath parsed files
-*.sage.py
-
-# Environments
-.env
-.envrc
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Conda environments
-conda-meta/
-
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs/Zensical documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
-
-# pytype static type analyzer
-.pytype/
-
-# Cython debug symbols
-cython_debug/
-
-# PyCharm
-#   JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#   be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#   and can be added to the global gitignore or merged into this file.  For a more nuclear
-#   option (not recommended) you can uncomment the following to ignore the entire idea folder.
-# .idea/
-
-# Abstra
-#   Abstra is an AI-powered process automation framework.
-#   Ignore directories containing user credentials, local state, and settings.
-#   Learn more at https://abstra.io/docs
-.abstra/
-
-# Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
-#   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, you
-#   could uncomment the following to ignore the entire vscode folder
-# .vscode/
-# Temporary file for partial code execution
-tempCodeRunnerFile.py
-
-# Ruff stuff:
-.ruff_cache/
-
-# PyPI configuration file
-.pypirc
-
-# Marimo
-marimo/_static/
-marimo/_lsp/
-__marimo__/
-
-# Streamlit
-.streamlit/secrets.toml
+if __name__ == "__main__":
+    data = load_data()
+    print(f"Dataset shape: {data.shape} | Fraud rate: {data['Class'].mean():.3%}")
+    trained_bundle = train_and_evaluate(data)
+    predict_sample(trained_bundle, data)
